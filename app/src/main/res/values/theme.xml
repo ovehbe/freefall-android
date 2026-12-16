@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Freefall</string>
+    <string name="touch_name">Freefall touch control</string>
+    <string name="touch_summary">Approve gestures and text entry during a Freefall session.</string>
+    <string name="touch_description">Freefall checks the active window and focused field to apply an action you approve. This service can inspect screen content and perform gestures. It does not record accessibility events. You can disable it here at any time.</string>
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0A0F19</item>
+        <item name="android:colorAccent">#83C9FF</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

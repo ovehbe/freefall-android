@@ -1,0 +1,8 @@
+Freefall for Android is an unofficial client. Portions of the protocol and the
+Freefall logo come from Freefall (Copyright 2026 Ivan Malison). See Freefall-MIT.txt.
+
+WebRTC for Android from https://github.com/webrtc-sdk/android
+See WebRTC-BSD.txt and WebRTC-SDK-MIT.txt.
+
+Kotlin, kotlinx.coroutines, AndroidX, OkHttp and Okio are distributed under
+the Apache License 2.0. See Apache-2.0.txt.

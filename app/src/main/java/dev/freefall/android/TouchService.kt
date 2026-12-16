@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -43,6 +44,12 @@ class TouchService : AccessibilityService() {
         if (pkg == packageName || pkg == "android" || pkg == "com.android.systemui" ||
             pkg.endsWith(".permissioncontroller") || pkg.endsWith(".packageinstaller") ||
             pkg.endsWith(".settings") || pkg.endsWith(".systemui")) return null
+        // Touch dispatch uses screen coordinates. Decline a target outside the
+        // foreground app, including the other half of a split-screen layout.
+        val bounds = Rect().also { root.getBoundsInScreen(it) }
+        fun outside(point: Point) = !bounds.contains(point.x, point.y)
+        if (action is Action.Tap && outside(action.at) ||
+            action is Action.Swipe && (outside(action.from) || outside(action.to))) return null
         val focus = root.findFocus(Node.FOCUS_INPUT)
         val input = focus?.inputType ?: 0
         val variation = input and InputType.TYPE_MASK_VARIATION

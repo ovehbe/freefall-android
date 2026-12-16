@@ -8,7 +8,6 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.os.*
 import android.provider.Settings
-import android.view.Display
 import android.view.WindowManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,8 +33,10 @@ class SessionService : Service() {
         private set
     var voice = false
         private set
-    var allowTouch = false
+    var mode = TouchMode.VIEW
         private set
+    val allowTouch get() = mode != TouchMode.VIEW
+    private var inputRevision = 0L
     private var closing = false
     private var panel: FloatingPanel? = null
     private var link: RtcLink? = null
@@ -64,7 +65,7 @@ class SessionService : Service() {
         val detail = if (voice) "Microphone on" else "Microphone off"
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_session).setOngoing(true).setOnlyAlertOnce(true)
-            .setContentTitle(title).setContentText("$detail · Tap for controls")
+            .setContentTitle(title).setContentText("$detail · ${mode.label} · Tap for controls")
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(PendingIntent.getActivity(this, 0, openIntent(), flags))
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
@@ -100,7 +101,8 @@ class SessionService : Service() {
             val token = intent.getParcelableExtra<Intent>("consent") ?: error("Missing projection")
             local = intent.getBooleanExtra("local", true)
             voice = !local && intent.getBooleanExtra("voice", false)
-            allowTouch = intent.getBooleanExtra("touch", false)
+            mode = TouchMode.forSession(intent.getBooleanExtra("touch", false),
+                intent.getBooleanExtra("alwaysAllow", false))
             val overlay = allowTouch || intent.getBooleanExtra("overlay", false)
             val prompt = intent.getStringExtra("prompt").orEmpty().take(3000)
             val profile = if (local) null else intent.getStringExtra("profile") ?: error("Missing account")
@@ -129,7 +131,7 @@ class SessionService : Service() {
             scope.launch {
                 try {
                     withTimeout(60_000) {
-                        rtc.start(token, voice, allowTouch, prompt, profile)
+                        rtc.start(token, voice, mode, prompt, profile)
                         while (!queue.ready) delay(100)
                     }
                 } catch (_: TimeoutCancellationException) {
@@ -166,8 +168,7 @@ class SessionService : Service() {
         if (closing) return
         val message = text.take(4000)
         state.value = SessionState(true, queue.ready, local, message,
-            "${screen.videoWidth} × ${screen.videoHeight}  ·  ${link?.format}  ·  " +
-                if (allowTouch) "Ask each time" else "View only")
+            "${screen.videoWidth} × ${screen.videoHeight}  ·  ${link?.format}  ·  ${mode.label}")
         panel?.say(message, queue.ready)
     }
 
@@ -177,13 +178,17 @@ class SessionService : Service() {
             "session.created" -> {
                 queue.receive(data)
                 if (local) {
-                    val msg = if (allowTouch) "Video works. Open a scrollable app, then tap Try scroll to review a swipe."
-                        else "Video and replies work. This test stays on your phone."
+                    val msg = when (mode) {
+                        TouchMode.VIEW -> "Video and replies work. This test stays on your phone."
+                        TouchMode.ASK -> "Video works. Open a scrollable app, then tap Try scroll to review a swipe."
+                        TouchMode.ALWAYS -> "Open a scrollable app. Try scroll will swipe immediately."
+                    }
                     simulate(JSONObject().put("type","computer.ink").put("tool","text1").put("text",msg))
                 } else say("Connected. Switch to the app you want help with.")
             }
             "computer.commands" -> queue.receive(data)
             "computer.safety.started" -> {
+                inputRevision++
                 safety = true
                 parser.cancel()
                 panel?.resolve(false)
@@ -193,6 +198,8 @@ class SessionService : Service() {
             "computer.safety.finished" -> {
                 safety = false
                 if (data.optString("outcome") == "blocked") {
+                    inputRevision++
+                    parser.cancel()
                     panel?.resolve(false)
                     say("Blocked. " + data.optString("explanation", "This action was declined."))
                 } else say(previous)
@@ -224,12 +231,12 @@ class SessionService : Service() {
                     return done(false)
                 }
                 val action = parser.parse(cmd) ?: return done(true)
-                review(action,done)
+                dispatch(action,done)
             }
         }
     }
 
-    private fun review(action: Action, done: (Boolean) -> Unit) {
+    private fun dispatch(action: Action, done: (Boolean) -> Unit) {
         val bubble = panel ?: return done(false)
         val touch = TouchService.instance ?: return done(false)
         val window = touch.target(action)
@@ -237,27 +244,22 @@ class SessionService : Service() {
             say("Open another app first. Freefall avoids system controls and protected fields.")
             return done(false)
         }
-        val description = when (action) {
-            is Action.Tap -> "Tap the marked spot"
-            is Action.Swipe -> "Swipe from the ring to the dot"
-            is Action.Type -> "Insert “${action.value}”"
-            is Action.Key -> "Press ${action.key}"
-        }
         val approval = Approval(window, SystemClock.elapsedRealtime())
-        reviewTime = scope.launch { delay(Approval.TIMEOUT_MS); bubble.resolve(false) }
-        val preview = if (action is Action.Type) "${window.pkg}\n$description" else "$description\n${window.pkg}"
-        bubble.review(action, preview) { approved ->
+        val revision = inputRevision
+        val automatic = mode == TouchMode.ALWAYS
+        fun proceed(approved: Boolean) {
             reviewTime?.cancel()
             scope.launch {
-                // Remove our own touch target before Android dispatches input.
+                // Allow the review panel to hide, and check the window again just before input.
                 delay(120)
                 fun complete(success: Boolean) {
                     if (closing) return
-                    bubble.restore()
+                    if (!automatic) bubble.restore()
                     if (local) say(if (success) "Swipe complete. You can stop the test now." else "Swipe skipped or the screen changed.")
                     done(success)
                 }
-                if (!approved || closing || safety || link?.fresh() != true || displayScreen() != screen) {
+                if (!approved || !allowTouch || closing || safety || inputRevision != revision ||
+                    link?.fresh() != true || displayScreen() != screen || bubble.blocks(action)) {
                     approval.accept(false, null, SystemClock.elapsedRealtime())
                     complete(false)
                 } else try {
@@ -265,6 +267,19 @@ class SessionService : Service() {
                 } catch (_: Exception) { complete(false) }
             }
         }
+        if (automatic) {
+            proceed(true)
+            return
+        }
+        val description = when (action) {
+            is Action.Tap -> "Tap the marked spot"
+            is Action.Swipe -> "Swipe from the ring to the dot"
+            is Action.Type -> "Insert “${action.value}”"
+            is Action.Key -> "Press ${action.key}"
+        }
+        reviewTime = scope.launch { delay(Approval.TIMEOUT_MS); bubble.resolve(false) }
+        val preview = if (action is Action.Type) "${window.pkg}\n$description" else "$description\n${window.pkg}"
+        bubble.review(action, preview, ::proceed)
     }
 
     fun touchLost() { if (allowTouch) finish("Touch service disconnected.") }
@@ -272,7 +287,7 @@ class SessionService : Service() {
     fun finish(reason: String) {
         if (closing) return
         closing = true
-        allowTouch = false
+        mode = TouchMode.VIEW
         current = null
         if (::queue.isInitialized) queue.close()
         scope.cancel()

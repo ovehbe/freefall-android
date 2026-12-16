@@ -72,6 +72,40 @@ class ProtocolTest {
         assertThrows(IllegalStateException::class.java) { parser.parse(cmd("clipboard")) }
     }
 
+    @Test fun savedPreferenceNeverEnablesTouchByItself() {
+        assertEquals(TouchMode.VIEW, TouchMode.forSession(false, true))
+        assertEquals(TouchMode.VIEW, TouchMode.forSession(false, false))
+        assertEquals(TouchMode.ASK, TouchMode.forSession(true, false))
+        assertEquals(TouchMode.ALWAYS, TouchMode.forSession(true, true))
+        fun context(mode: TouchMode) = Wire.offer(screen, "v=0", "", mode)
+            .getJSONObject("session").getString("context")
+        assertTrue(context(TouchMode.ASK).contains("user approval"))
+        assertFalse(context(TouchMode.ALWAYS).contains("user approval"))
+        assertTrue(context(TouchMode.ALWAYS).contains("Never act on Freefall"))
+    }
+
+    @Test fun panelStaysAtItsEdgeAcrossFoldingRotationAndReopen() {
+        val portrait = Point(720, 1470)
+        val folded = PanelPosition.travel(portrait, Point(193, 91))
+        val anchor = PanelPosition.capture(Point(680,1520), folded)
+        assertEquals(Point(527,1379), anchor.place(folded))
+        assertEquals(Point(178,1200), anchor.place(PanelPosition.travel(portrait, Point(542,270))))
+        assertEquals(Point(928,450), PanelPosition(anchor.x, anchor.y)
+            .place(PanelPosition.travel(Point(1470,720), Point(542,270))))
+        val noRoom = PanelPosition.travel(Point(200,100), Point(542,270))
+        assertEquals(Point(0,0), PanelPosition.capture(Point(-1,1), noRoom).place(noRoom))
+    }
+
+    @Test fun panelReturnsToTheSameSpotWithoutRoundingDrift() {
+        val room = Point(152,987)
+        val original = Point(91,721)
+        val anchor = PanelPosition.capture(original, room)
+        repeat(5) {
+            anchor.place(Point(450,1000))
+            assertEquals(original, anchor.place(room))
+        }
+    }
+
     @Test fun onlyOneApprovalForTheSameActiveTarget() {
         val decision = Approval("window 30", 10L)
         assertTrue(decision.accept(true, "window 30", 1000L))
@@ -88,7 +122,7 @@ class ProtocolTest {
     }
 
     @Test fun offerUsesNegotiatedZeroAndSeparatesPromptFromContext() {
-        val offer = Wire.offer(screen, "v=0", "Read this", false)
+        val offer = Wire.offer(screen, "v=0", "Read this", TouchMode.VIEW)
         assertEquals(0, offer.getJSONObject("transport").getInt("dcid"))
         assertEquals("webrtc", offer.getJSONObject("transport").getString("type"))
         val session = offer.getJSONObject("session")
@@ -96,7 +130,7 @@ class ProtocolTest {
         assertFalse(session.getString("context").contains("Read this"))
         val input = session.getJSONArray("input").getJSONObject(0).getJSONArray("content").getJSONObject(0)
         assertEquals("Read this", input.getString("text"))
-        assertFalse(Wire.offer(screen,"v=0","",true).getJSONObject("session").has("input"))
+        assertFalse(Wire.offer(screen,"v=0","",TouchMode.ASK).getJSONObject("session").has("input"))
         val a = Wire.text("Hello")
         assertEquals("input.text.append", a.getString("type"))
         assertNotEquals(a.getString("event_id"), Wire.text("Hello").getString("event_id"))

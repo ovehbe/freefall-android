@@ -27,6 +27,7 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("controls", MODE_PRIVATE) }
     private var voice = false
     private var touch = false
+    private val alwaysAllow get() = prefs.getBoolean("alwaysAllow", false)
     private var overlay = false
     private var pendingControl = ""
     private var sheet: Dialog? = null
@@ -38,7 +39,7 @@ class MainActivity : Activity() {
     private var vaultError = false
     private var composer: EditText? = null
 
-    private class StartRequest(val local: Boolean, val voice: Boolean, val touch: Boolean,
+    private class StartRequest(val local: Boolean, val voice: Boolean, val mode: TouchMode,
         val overlay: Boolean, val prompt: String, val id: String?)
 
     @Suppress("DEPRECATION")
@@ -185,18 +186,39 @@ class MainActivity : Activity() {
                 render()
             }
             divider(options)
-            option(options,"reply","Floating replies", if (touch) "Required for approval" else "Show over other apps",
+            option(options,"reply","Floating replies", if (touch) "Drag the header to move" else "Show over other apps",
                 overlay || touch,cyan) {
                 when {
-                    touch -> toast("Turn off touch control to hide the approval panel.")
+                    touch -> toast("Turn off touch control to hide the floating panel.")
                     overlay -> { setOverlay(false); render() }
                     Settings.canDrawOverlays(this) -> { setOverlay(true); render() }
                     else -> permission("overlay")
                 }
             }
             divider(options)
-            option(options,"touch","Touch control", if (touch) "Approve every action" else "View only",touch,0xffbeacff.toInt()) {
-                if (touch) { touch = false; render() } else permission("touch")
+            option(options,"touch","Touch control", if (touch) "While sharing" else "View only",touch,0xffbeacff.toInt()) {
+                if (!touch && TouchService.instance == null) permission("touch")
+                else { touch = !touch; render() }
+            }
+            if (touch) {
+                val modes = options.put(line().apply {
+                    background = shape(bg,16)
+                    pad(3,3)
+                },height=50)
+                for (mode in listOf(TouchMode.ASK, TouchMode.ALWAYS)) {
+                    val selected = mode == TouchMode.forSession(true, alwaysAllow)
+                    modes.put(label(mode.label,14,if (selected) white else muted,true).apply {
+                        isSelected = selected
+                        gravity = Gravity.CENTER
+                        filterTouchesWhenObscured = true
+                        if (selected) background = shape(raised,13,border)
+                        action {
+                            prefs.edit().putBoolean("alwaysAllow", mode == TouchMode.ALWAYS).apply()
+                            render()
+                        }
+                    },0,MATCH,weight=1f)
+                }
+                options.put(View(this), height=10)
             }
         } else {
             val info = column.put(line(true).apply { background = shape(panel,22,border); pad(18,18) },top=top)
@@ -247,7 +269,7 @@ class MainActivity : Activity() {
 
     private fun option(parent: LinearLayout, kind: String, title: String, subtitle: String,
                        enabled: Boolean, color: Int, onChange: () -> Unit) {
-        val row = parent.put(line().apply { action(onChange) },height=72)
+        val row = parent.put(line().apply { filterTouchesWhenObscured = true; action(onChange) },height=72)
         row.put(Icon(this,kind,color).apply {
             background = shape((color and 0xffffff) or 0x1d000000,13)
             pad(9,9)
@@ -307,27 +329,19 @@ class MainActivity : Activity() {
 
     private fun permission(kind: String) {
         val control = kind == "touch"
-        val connected = control && TouchService.instance != null
-        val title = if (control) "Approve each action" else "Show floating replies"
+        val title = if (control) "Enable touch control" else "Show floating replies"
         val body = if (control)
-            "Android accessibility access lets Freefall inspect the active app and focused field and perform taps, swipes and typing. During a session you review each action before it runs. Freefall does not record accessibility events.\n\n" +
-                if (connected) "Android access is already enabled. You can disable it in Accessibility settings at any time."
-                else "Enable Freefall touch control in Accessibility settings, then return here. You can disable it there at any time."
-        else "Allow Freefall to appear over other apps during a session. Drag the logo to move it, tap to fold replies, or use the red square to stop."
+            "Android accessibility access lets Freefall check the active app and focused field, tap, swipe and type while sharing. You can review each action or allow them automatically. Freefall saves no accessibility event history.\n\nEnable Freefall touch control in Accessibility settings, then return here. You can disable it there at any time."
+        else "Show Freefall over other apps during a session. Drag the header to move it, tap the logo to fold replies or use the red square to stop."
         dialog(title,body) { box,d ->
-            val next = when {
-                connected -> "Enable for next session"
-                control -> "Open Accessibility settings"
-                else -> "Open overlay settings"
-            }
-            box.put(button(next) {
+            box.put(button(if (control) "Open Accessibility settings" else "Open overlay settings") {
                 d.dismiss()
-                if (control && TouchService.instance != null) { touch = true; render() }
-                else {
-                    pendingControl = kind
-                    val intent = if (control) Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                        else Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-                    runCatching { startActivity(intent) }.onFailure { toast("Open permissions in Android settings.") }
+                pendingControl = kind
+                val intent = if (control) Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    else Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                runCatching { startActivity(intent) }.onFailure {
+                    pendingControl = ""
+                    toast("Open permissions in Android settings.")
                 }
             },top=20)
         }
@@ -336,7 +350,13 @@ class MainActivity : Activity() {
     private fun confirmStart(local: Boolean) {
         hideKeyboard()
         val profile = if (local) null else account() ?: return accounts()
-        val control = if (touch) "Review each gesture or text entry in the floating panel." else "View only. Freefall cannot tap or type."
+        val mode = TouchMode.forSession(touch, alwaysAllow)
+        val control = when (mode) {
+            TouchMode.VIEW -> "View only. Freefall cannot tap or type."
+            TouchMode.ASK -> "Review each gesture or text entry in the floating panel."
+            TouchMode.ALWAYS -> if (local) "Always allow is on. Try scroll will swipe immediately."
+                else "Always allow is on. Freefall can tap, swipe, type and press keys without asking again while sharing."
+        }
         val body = if (local) "Test screen video and replies between two connections on this phone. No video leaves the device. The microphone stays off.\n\n$control"
         else "Share the entire screen${if (voice) " and microphone" else ""} with Skydive using ${profile?.label}. Live sessions use account quota. Close private content before continuing.\n\n$control"
         dialog(if (local) "Local screen test" else "Share your screen?",body) { box,d ->
@@ -344,7 +364,7 @@ class MainActivity : Activity() {
             box.put(button(if (local) "Start local test" else "Continue to Android") {
                 d.dismiss()
                 banner = ""
-                request = StartRequest(local,!local && voice,touch,overlay,if (local) "" else composer?.text?.toString().orEmpty(),profile?.id)
+                request = StartRequest(local,!local && voice,mode,overlay,if (local) "" else composer?.text?.toString().orEmpty(),profile?.id)
                 permissions()
             },top=18)
         }
@@ -384,7 +404,8 @@ class MainActivity : Activity() {
         request = null
         if (result != RESULT_OK || data == null || SessionService.current != null) return
         startForegroundService(Intent(this, SessionService::class.java).setAction(SessionService.START)
-            .putExtra("consent",data).putExtra("local",req.local).putExtra("touch",req.touch)
+            .putExtra("consent",data).putExtra("local",req.local).putExtra("touch",req.mode != TouchMode.VIEW)
+            .putExtra("alwaysAllow",req.mode == TouchMode.ALWAYS)
             .putExtra("overlay",req.overlay).putExtra("voice",req.voice)
             .putExtra("prompt",req.prompt).putExtra("profile",req.id))
     }

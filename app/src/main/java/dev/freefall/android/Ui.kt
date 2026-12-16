@@ -105,6 +105,10 @@ class Icon(context: Context, val type: String, private val tint: Int = accent) :
                 c.drawCircle(12f,8f,4f,p)
                 c.drawArc(4f,14f,20f,27f,185f,170f,false,p)
             }
+            "grip" -> {
+                p.style = Paint.Style.FILL
+                for (x in 9..15 step 6) for (y in 5..19 step 7) c.drawCircle(x.toFloat(),y.toFloat(),1.65f,p)
+            }
             "down" -> path(6,9,12,15,18,9)
             "mic" -> {
                 c.drawRoundRect(9f,2f,15f,14f,4f,4f,p)

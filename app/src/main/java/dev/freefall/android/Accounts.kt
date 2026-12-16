@@ -40,7 +40,7 @@ object Api {
     private suspend fun post(url: String, body: RequestBody, credential: Credential? = null,
                              polling: Boolean = false): JSONObject? {
         val request = Request.Builder().url(url).post(body).header("Accept", "application/json")
-            .header("User-Agent", "FreefallAndroid/0.1.0")
+            .header("User-Agent", "FreefallAndroid/0.1.1")
         if (credential != null) {
             check(url == "https://chatgpt.com/realtime/sd")
             request.header("Authorization", "Bearer ${credential.access}")

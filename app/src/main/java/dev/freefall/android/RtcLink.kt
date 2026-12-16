@@ -148,7 +148,7 @@ class RtcLink(
         return p.localDescription
     }
 
-    suspend fun start(token: Intent, voice: Boolean, touch: Boolean, prompt: String, account: String?) {
+    suspend fun start(token: Intent, voice: Boolean, mode: TouchMode, prompt: String, account: String?) {
         if (!initialized) {
             PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
                 .setEnableInternalTracer(false).createInitializationOptions())
@@ -216,7 +216,7 @@ class RtcLink(
             simulate(Wire.event("session.created"))
         } else {
             val credential = Accounts(context).credentials(account)
-            val body = Wire.offer(screen, offer.description, prompt, touch)
+            val body = Wire.offer(screen, offer.description, prompt, mode)
             val answer = SessionDescription(SessionDescription.Type.ANSWER, Api.signal(body, credential))
             sdp { p.setRemoteDescription(it, answer) }
         }

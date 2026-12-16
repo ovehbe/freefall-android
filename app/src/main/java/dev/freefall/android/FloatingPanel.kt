@@ -74,10 +74,11 @@ private class Marks(context: Context, private val screen: Screen) : View(context
     }
 }
 
-class FloatingPanel(private val host: Context, screen: Screen, private val session: SessionService) {
+class FloatingPanel(private val host: Context, private val screen: Screen, private val session: SessionService) {
     private val windows = host.getSystemService(WindowManager::class.java)
     private val type = if (host is TouchService) W.TYPE_ACCESSIBILITY_OVERLAY else W.TYPE_APPLICATION_OVERLAY
     private val marks = Marks(host, screen)
+    private val edge = host.dp(8)
     private val timer = Handler(Looper.getMainLooper())
     private val card = host.line(true)
     private val width = min(310, (screen.width / host.resources.displayMetrics.density).toInt() - 24)
@@ -93,7 +94,12 @@ class FloatingPanel(private val host: Context, screen: Screen, private val sessi
     private var message = "Preparing the screen…"
     private var review = ""
     private var active = false
-    private var restingY = 0
+    private val prefs = host.getSharedPreferences("controls", Context.MODE_PRIVATE)
+    private var position = if (prefs.contains("panelX") && prefs.contains("panelY"))
+        PanelPosition(prefs.getFloat("panelX",0f), prefs.getFloat("panelY",0f)) else null
+    private var avoidTap: Point? = null
+    private var dragging = false
+    private var deferredMessage = false
     private var closed = false
     private val fold = Runnable {
         if (pending == null && !closed) { expanded = false; show() }
@@ -111,6 +117,7 @@ class FloatingPanel(private val host: Context, screen: Screen, private val sessi
         windows.addView(marks, ink)
         card.elevation = host.dp(7).toFloat()
         card.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        card.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> place() }
         windows.addView(card, layout)
         show()
     }
@@ -121,20 +128,18 @@ class FloatingPanel(private val host: Context, screen: Screen, private val sessi
     fun say(text: String, connected: Boolean) {
         message = text
         active = connected
-        if (pending == null) { expanded = true; show() }
+        if (dragging) deferredMessage = true
+        else if (pending == null) { expanded = true; show() }
     }
 
     fun review(action: Action, text: String, answer: (Boolean) -> Unit) {
+        if (dragging) return answer(false)
         check(pending == null)
         pending = answer
         marks.target = action
         review = text
         expanded = true
-        restingY = layout.y
-        layout.y = host.dp(36)
-        if (action is Action.Tap && action.at.y < host.dp(285)) {
-            layout.y = (marks.height - host.dp(260)).coerceAtLeast(0)
-        }
+        avoidTap = (action as? Action.Tap)?.at
         show()
     }
 
@@ -142,17 +147,64 @@ class FloatingPanel(private val host: Context, screen: Screen, private val sessi
         val callback = pending ?: return
         pending = null
         marks.target = null
+        avoidTap = null
         card.visibility = View.INVISIBLE
         callback(accepted)
     }
 
     fun restore() {
         if (!closed) {
-            layout.y = restingY
             card.visibility = View.VISIBLE
             expanded = false
             show()
         }
+    }
+
+    // Keep the interactive window inside the usable display, excluding system bars.
+    @Suppress("DEPRECATION")
+    private fun travel(): Point {
+        val frame = Rect().also { card.getWindowVisibleDisplayFrame(it) }
+        if (frame.isEmpty) frame.set(0,0,screen.width,screen.height)
+        // An accessibility overlay can extend behind the navigation gesture handle.
+        val insets = card.rootWindowInsets
+        val nav = if (android.os.Build.VERSION.SDK_INT >= 30)
+            insets?.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())?.bottom
+            else insets?.stableInsetBottom
+        frame.bottom = min(frame.bottom, screen.height - maxOf(nav ?: 0,host.dp(24)))
+        return PanelPosition.travel(Point(frame.width(),frame.height()),
+            Point(card.width + 2*edge,card.height + 2*edge))
+    }
+
+    private fun offset() = Point(layout.x - edge, layout.y - edge)
+
+    private fun move(point: Point) {
+        if (closed || offset() == point) return
+        layout.x = point.x + edge
+        layout.y = point.y + edge
+        windows.updateViewLayout(card,layout)
+    }
+
+    private fun place() {
+        if (closed || dragging || card.width == 0 || card.height == 0) return
+        val room = travel()
+        val home = position?.place(room) ?: Point(min(room.x,host.dp(4)), min(room.y,host.dp(48)))
+        val target = avoidTap
+        val y = if (target == null) home.y else if (target.y < screen.height/2) room.y else 0
+        move(Point(home.x,y))
+    }
+
+    // Never dispatch a synthetic touch onto the floating controls or interrupt a drag.
+    fun blocks(action: Action): Boolean {
+        if (closed || dragging) return true
+        if (!card.isShown) return false
+        val start = when (action) {
+            is Action.Tap -> action.at
+            is Action.Swipe -> action.from
+            else -> return false
+        }
+        val xy = IntArray(2)
+        card.getLocationOnScreen(xy)
+        return start.x in xy[0] until xy[0] + card.width && start.y in xy[1] until xy[1] + card.height
     }
 
     private fun toggle() {
@@ -168,50 +220,31 @@ class FloatingPanel(private val host: Context, screen: Screen, private val sessi
             if (checking) 0xffffcf67.toInt() else 0xff335676.toInt())
         card.pad(if (expanded) 10 else 4, 4)
         val row = card.put(host.line(), if (expanded) width - 20 else WRAP)
-        val handle = row.put(ImageView(host).apply {
+        val handle = row.put(host.line().apply {
+            contentDescription = "Freefall. Drag to move. Tap to fold or open."
+            action { toggle() }
+        }, if (expanded) 0 else WRAP, 44, weight=if (expanded) 1f else 0f)
+        handle.put(ImageView(host).apply {
             setImageResource(R.drawable.mark)
             pad(7,7)
-            contentDescription = "Freefall. Tap to fold or open. Drag to move."
-            action { toggle() }
         }, 44, 44)
-        var origX = 0
-        var origY = 0
-        var downX = 0f
-        var downY = 0f
-        var moving = false
-        handle.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    origX = layout.x; origY = layout.y
-                    downX = event.rawX; downY = event.rawY
-                    moving = false
-                    timer.removeCallbacks(fold)
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - downX).toInt()
-                    val dy = (event.rawY - downY).toInt()
-                    if (abs(dx) + abs(dy) > host.dp(6)) moving = true
-                    if (moving) {
-                        layout.x = (origX + dx).coerceIn(0, (marks.width-card.width).coerceAtLeast(0))
-                        layout.y = (origY + dy).coerceIn(0, (marks.height-card.height-host.dp(50)).coerceAtLeast(0))
-                        windows.updateViewLayout(card,layout)
-                    }
-                }
-                MotionEvent.ACTION_UP -> if (!moving) v.performClick() else if (expanded && pending == null) timer.postDelayed(fold, 10000)
-                MotionEvent.ACTION_CANCEL -> if (expanded && pending == null) timer.postDelayed(fold, 10000)
-            }
-            true
-        }
         if (expanded) {
             val title = when {
                 checking -> "Review action"
-                session.local -> "Local test"
                 !active -> "Connecting"
+                session.mode == TouchMode.ALWAYS -> when {
+                    session.local -> "Local · Auto"
+                    session.voice -> "Auto · Mic on"
+                    else -> "Sharing · Auto"
+                }
+                session.local -> "Local test"
                 session.voice -> "Sharing · Mic on"
                 else -> "Sharing screen"
             }
-            row.put(host.label(title,14, if (checking) 0xffffcf67.toInt() else cyan, true),0,42,weight=1f)
+            handle.put(host.label(title,14, if (checking) 0xffffcf67.toInt() else cyan, true),0,42,weight=1f)
         }
+        handle.put(Icon(host,"grip",muted), if (expanded) 25 else 17, 24)
+        bindDrag(handle)
         row.put(Icon(host,"stop",errorRed).apply {
             background = host.shape(0xff382333.toInt(), 20)
             contentDescription = "Stop session"
@@ -244,6 +277,51 @@ class FloatingPanel(private val host: Context, screen: Screen, private val sessi
             actions.setPadding(0,0,0,host.dp(6))
         }
         windows.updateViewLayout(card,layout)
+    }
+
+    private fun bindDrag(handle: View) {
+        val slop = ViewConfiguration.get(host).scaledTouchSlop
+        var start = Point(0,0)
+        var downX = 0f
+        var downY = 0f
+        var moving = false
+        handle.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    start = offset()
+                    downX = event.rawX
+                    downY = event.rawY
+                    moving = false
+                    dragging = true
+                    timer.removeCallbacks(fold)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downX).toInt()
+                    val dy = (event.rawY - downY).toInt()
+                    if (abs(dx) + abs(dy) > slop) moving = true
+                    if (moving) {
+                        val room = travel()
+                        move(Point((start.x + dx).coerceIn(0,room.x), (start.y + dy).coerceIn(0,room.y)))
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    dragging = false
+                    val released = event.actionMasked == MotionEvent.ACTION_UP
+                    if (moving && released) {
+                        avoidTap = null
+                        val saved = PanelPosition.capture(offset(),travel())
+                        position = saved
+                        prefs.edit().putFloat("panelX",saved.x).putFloat("panelY",saved.y).apply()
+                    } else if (!released) place()
+                    if (deferredMessage) {
+                        deferredMessage = false
+                        if (pending == null) { expanded = true; show() }
+                    } else if (!moving && released) view.performClick()
+                    else if (expanded && pending == null) timer.postDelayed(fold, 10000)
+                }
+            }
+            true
+        }
     }
 
     fun close() {
